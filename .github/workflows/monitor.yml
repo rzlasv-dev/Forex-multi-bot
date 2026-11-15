@@ -7,10 +7,10 @@ on:
   schedule:
     - cron: '0 */6 * * 1-5'
 
-# PENGAMAN UTAMA: Otomatis bunuh runner lama jika ada runner baru aktif
+# PENGAMAN UTAMA: Hanya manual workflow_dispatch yang memutus runner lama; cron tidak membunuh relay sehat
 concurrency:
   group: forex-runner-singleton
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   run-monitor:
@@ -31,6 +31,14 @@ jobs:
         run: |
           pip install -r requirements.txt
 
+      - name: Restore Bot State Cache
+        uses: actions/cache/restore@v4
+        with:
+          path: triggered_setups.json
+          key: forex-bot-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            forex-bot-state-
+
       - name: Run Forex Engine (5.5 Hours Relay)
         env:
           PYTHONUNBUFFERED: "1"
@@ -39,6 +47,23 @@ jobs:
           TWELVE_API_KEY: ${{ secrets.TWELVE_API_KEY }}
         run: |
           python -u bot.py
+
+      - name: Check Bot State File
+        id: state_file
+        if: always()
+        run: |
+          if [ -f triggered_setups.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save Bot State Cache
+        if: always() && steps.state_file.outputs.exists == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: triggered_setups.json
+          key: forex-bot-state-${{ github.run_id }}-${{ github.run_attempt }}
 
       # HANYA pemicu relay jika selesai normal (mencegah spam loop jika ada error syntax)
       - name: Auto-Relay to Next Runner
