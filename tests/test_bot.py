@@ -174,6 +174,7 @@ class TestTimeMarketAndMainLoop(unittest.TestCase):
 
         def _fake_send(msg):
             sent_messages.append(msg)
+            return True
 
         def _run_one_cycle(now_dt, initial_status="OPEN", event_name="workflow_dispatch", emit_poi=True, emit_m5=False):
             sent_messages.clear()

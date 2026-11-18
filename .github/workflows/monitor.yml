@@ -73,6 +73,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TWELVE_API_KEY: ${{ secrets.TWELVE_API_KEY }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
+          SPREAD_USD: ${{ vars.SPREAD_USD }}
+          SLIPPAGE_USD: ${{ vars.SLIPPAGE_USD }}
         run: |
           python -u bot.py
 

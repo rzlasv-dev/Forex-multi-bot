@@ -10,6 +10,7 @@ from htf_engine import analyze_htf_narrative
 from ict_time import get_ict_window_info, is_forex_market_closed, is_xau_rollover_break
 from market_data import add_indicators, resample_to_1d, resample_to_4h
 from setup_engine import scan_15m_poi, scan_m5_confirmation
+from trade_sim import DEFAULT_COST, OPEN_STATUSES, CostModel, step_trade_bar
 
 DEFAULT_CFG = {"symbol": "XAU/USD", "pip": 0.1, "digits": 2, "name": "GOLD (Spot)"}
 
@@ -39,77 +40,28 @@ def load_ohlc_file(path: str) -> pd.DataFrame:
     return add_indicators(df)
 
 
-def _step_trade_bar(trade: dict, bar: pd.Series, win_info: dict):
+def _step_trade_bar(trade: dict, bar: pd.Series, win_info: dict, cost: CostModel = DEFAULT_COST):
     status = trade["status"]
-    if status not in ("PENDING", "FILLED", "TP1_HIT"):
+    if status not in OPEN_STATUSES:
         return
 
-    is_bull = trade["direction"] == "BULLISH"
-    entry = trade["entry"]
-    sl = trade["sl"]
-    tp1 = trade["tp1"]
-    tp2 = trade["tp2"]
-    b_low = float(bar["low"])
-    b_high = float(bar["high"])
+    if status == "PENDING" and win_info["kz_id"] != trade["kz_id"]:
+        trade["status"] = "EXPIRED_KZ"
+        return
 
-    if status == "PENDING":
-        if win_info["kz_id"] != trade["kz_id"]:
-            trade["status"] = "EXPIRED_KZ"
-            return
-        if is_bull:
-            if b_high >= tp1 and b_low > entry:
-                trade["status"] = "CANCELLED_FRONTRUN"
-                return
-            if b_low <= sl and b_high < entry:
-                trade["status"] = "CANCELLED_INVALIDATED"
-                return
-            if b_low <= entry <= b_high:
-                trade["status"] = "FILLED"
-                trade["filled_at"] = bar["datetime"].isoformat()
-                # Konservatif: bila candle yang sama menyentuh entry dan langsung menembus SL
-                if b_low <= sl:
-                    trade["status"] = "SL_HIT"
-                    trade["pnl_r"] = -1.0
-                return
-        else:
-            if b_low <= tp1 and b_high < entry:
-                trade["status"] = "CANCELLED_FRONTRUN"
-                return
-            if b_high >= sl and b_low > entry:
-                trade["status"] = "CANCELLED_INVALIDATED"
-                return
-            if b_low <= entry <= b_high:
-                trade["status"] = "FILLED"
-                trade["filled_at"] = bar["datetime"].isoformat()
-                if b_high >= sl:
-                    trade["status"] = "SL_HIT"
-                    trade["pnl_r"] = -1.0
-                return
-
-    elif status == "FILLED":
-        if (is_bull and b_low <= sl) or (not is_bull and b_high >= sl):
-            trade["status"] = "SL_HIT"
-            trade["pnl_r"] = -1.0
-            return
-        if (is_bull and b_high >= tp1) or (not is_bull and b_low <= tp1):
-            trade["status"] = "TP1_HIT"
-            trade["pnl_r"] = 0.5 * trade["rr_tp1"]
-            if (is_bull and b_high >= tp2) or (not is_bull and b_low <= tp2):
-                trade["status"] = "TP2_HIT"
-                trade["pnl_r"] = 0.5 * trade["rr_tp1"] + 0.5 * trade["rr_tp2"]
-            return
-
-    elif status == "TP1_HIT":
-        if (is_bull and b_high >= tp2) or (not is_bull and b_low <= tp2):
-            trade["status"] = "TP2_HIT"
-            trade["pnl_r"] = 0.5 * trade["rr_tp1"] + 0.5 * trade["rr_tp2"]
-            return
-        if (is_bull and b_low <= entry) or (not is_bull and b_high >= entry):
-            trade["status"] = "CLOSED_BE"
-            return
+    bar_ts = bar["datetime"].isoformat()
+    events = step_trade_bar(
+        trade,
+        bar_low=float(bar["low"]),
+        bar_high=float(bar["high"]),
+        bar_ts=bar_ts,
+        cost=cost,
+    )
+    if "ENTRY_FILLED" in events:
+        trade["filled_at"] = bar_ts
 
 
-def summarize_trades(trades: list[dict], label: str) -> dict:
+def summarize_trades(trades: list[dict], label: str, cost: CostModel = DEFAULT_COST) -> dict:
     total_signals = len(trades)
     filled = [t for t in trades if t["status"] in ("FILLED", "TP1_HIT", "TP2_HIT", "SL_HIT", "CLOSED_BE")]
     closed = [t for t in trades if t["status"] in ("TP1_HIT", "TP2_HIT", "SL_HIT", "CLOSED_BE")]
@@ -141,13 +93,21 @@ def summarize_trades(trades: list[dict], label: str) -> dict:
     profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (float("inf") if gross_win > 0 else 0.0)
 
     by_session: dict[str, dict] = {}
+    by_grade: dict[str, dict] = {}
     for t in closed:
         tag = t.get("session_tag", "Unknown")
         bucket = by_session.setdefault(tag, {"trades": 0, "wins": 0, "net_r": 0.0})
         bucket["trades"] += 1
         if t["pnl_r"] > 0:
             bucket["wins"] += 1
-        bucket["net_r"] += t["pnl_r"]
+        bucket["net_r"] = round(bucket["net_r"] + t["pnl_r"], 3)
+
+        g_key = "B (HIGH RISK)" if t.get("counter_htf") else t.get("grade_key", "A")
+        gb = by_grade.setdefault(g_key, {"trades": 0, "wins": 0, "net_r": 0.0})
+        gb["trades"] += 1
+        if t["pnl_r"] > 0:
+            gb["wins"] += 1
+        gb["net_r"] = round(gb["net_r"] + t["pnl_r"], 3)
 
     return {
         "mode": label,
@@ -166,7 +126,10 @@ def summarize_trades(trades: list[dict], label: str) -> dict:
         "profit_factor": round(profit_factor, 2) if profit_factor != float("inf") else "inf",
         "max_drawdown_r": round(max_dd, 2),
         "max_consec_losses": max_consec_loss,
+        "spread_usd": cost.spread,
+        "slippage_usd": cost.slippage,
         "by_session": by_session,
+        "by_grade": by_grade,
     }
 
 
@@ -178,9 +141,11 @@ def run_backtest(
     mode: str = "both",
     cfg: dict | None = None,
     warmup_bars: int = 120,
+    cost: CostModel = DEFAULT_COST,
 ) -> dict:
     """
-    Walk-forward zero-lookahead backtester untuk membandingkan Mode 15M Limit vs Mode Hybrid M5.
+    Walk-forward zero-lookahead backtester untuk membandingkan Mode 15M Limit vs Mode Hybrid M5
+    menggunakan state machine & biaya spread/slippage yang sama dengan live engine.
     """
     cfg = cfg or DEFAULT_CFG
     df_15m = df_15m.sort_values("datetime").reset_index(drop=True)
@@ -222,9 +187,9 @@ def run_backtest(
 
         if run_limit:
             for tr in trades_limit:
-                if tr["status"] in ("PENDING", "FILLED", "TP1_HIT"):
+                if tr["status"] in OPEN_STATUSES:
                     for b in intrabar_rows:
-                        _step_trade_bar(tr, b, win_info)
+                        _step_trade_bar(tr, b, win_info, cost=cost)
 
         if run_m5:
             # Cek konfirmasi M5 di setiap penutupan bar M5 dalam interval 15M ini
@@ -233,8 +198,8 @@ def run_backtest(
                 m5_win = get_ict_window_info(m5_close_utc)
 
                 for tr in trades_m5:
-                    if tr["status"] in ("PENDING", "FILLED", "TP1_HIT"):
-                        _step_trade_bar(tr, m5_bar, m5_win)
+                    if tr["status"] in OPEN_STATUSES:
+                        _step_trade_bar(tr, m5_bar, m5_win, cost=cost)
 
                 if not m5_win["in_kz"] or not watching_pois:
                     continue
@@ -246,10 +211,10 @@ def run_backtest(
                     if m5_win["kz_id"] != poi["kz_id"]:
                         poi["status"] = "EXPIRED_KZ"
                         continue
-                    # Cek invalidasi POI pada bar M5 berjalan
+                    # Cek invalidasi POI pada bar M5 berjalan (Bid/Ask konsisten dengan live)
                     is_bull = poi["direction"] == "BULLISH"
                     if (is_bull and float(m5_bar["low"]) <= poi["sl"]) or (
-                        not is_bull and float(m5_bar["high"]) >= poi["sl"]
+                        not is_bull and (float(m5_bar["high"]) + cost.spread) >= poi["sl"]
                     ):
                         poi["status"] = "CANCELLED_INVALIDATED"
                         continue
@@ -273,6 +238,8 @@ def run_backtest(
                                 "rr_tp2": rr_tp2,
                                 "kz_id": m5_sig["kz_id"],
                                 "session_tag": m5_win["session_tag"],
+                                "grade_key": m5_sig.get("grade_key", "A+"),
+                                "counter_htf": bool(m5_sig.get("counter_htf", False)),
                                 "status": "PENDING",
                                 "pnl_r": 0.0,
                             }
@@ -287,21 +254,29 @@ def run_backtest(
         slice_1d = df_1d[df_1d["datetime"] < pd.Timestamp(now_utc)] if df_1d is not None else None
 
         htf_ctx = analyze_htf_narrative(slice_15m, df_4h=slice_4h, df_1d=slice_1d, now_utc=now_utc)
+        # Batalkan POI WATCHING_M5 jika bias HTF berbalik (konsisten dengan live lifecycle)
+        if run_m5 and htf_ctx["bias"] in ("BULLISH", "BEARISH"):
+            for poi in watching_pois.values():
+                if poi["status"] == "WATCHING_M5" and poi["direction"] != htf_ctx["bias"]:
+                    poi["status"] = "CANCELLED_BIAS_FLIP"
+
         setup = scan_15m_poi("XAU/USD", slice_15m, htf_ctx, cfg, now_utc=now_utc, require_killzone=True)
 
         if setup.get("has_setup") and setup.get("is_fresh") and setup["setup_id"] not in seen_poi_ids:
             poi_id = setup["setup_id"]
             seen_poi_ids.add(poi_id)
-            risk = abs(setup["entry_price"] - setup["sl_price"])
-            rr_tp1 = abs(setup["tp1_price"] - setup["entry_price"]) / max(risk, 1e-9)
-            rr_tp2 = abs(setup["tp2_price"] - setup["entry_price"]) / max(risk, 1e-9)
+            # Mode 15M Limit memakai tepi fill realistis (sentuhan pertama limit zone)
+            limit_entry = float(setup.get("fill_edge", setup["entry_price"]))
+            risk = abs(limit_entry - float(setup["sl_price"]))
+            rr_tp1 = abs(float(setup["tp1_price"]) - limit_entry) / max(risk, 1e-9)
+            rr_tp2 = abs(float(setup["tp2_price"]) - limit_entry) / max(risk, 1e-9)
 
             if run_limit:
                 trades_limit.append(
                     {
                         "id": poi_id,
                         "direction": setup["raw_direction"],
-                        "entry": float(setup["entry_price"]),
+                        "entry": limit_entry,
                         "sl": float(setup["sl_price"]),
                         "tp1": float(setup["tp1_price"]),
                         "tp2": float(setup["tp2_price"]),
@@ -309,6 +284,8 @@ def run_backtest(
                         "rr_tp2": rr_tp2,
                         "kz_id": setup["kz_id"],
                         "session_tag": setup["session_tag"],
+                        "grade_key": setup.get("grade_key", "A"),
+                        "counter_htf": bool(setup.get("counter_htf", False)),
                         "status": "PENDING",
                         "pnl_r": 0.0,
                     }
@@ -325,15 +302,17 @@ def run_backtest(
                     "c3_ts": setup["c3_ts"],
                     "kz_id": setup["kz_id"],
                     "htf_info": setup["htf_info"],
+                    "grade_key": setup.get("grade_key", "A"),
+                    "counter_htf": bool(setup.get("counter_htf", False)),
                     "status": "WATCHING_M5",
                 }
 
     results = {}
     if run_limit:
-        results["limit_15m"] = summarize_trades(trades_limit, "15M Limit Zone")
+        results["limit_15m"] = summarize_trades(trades_limit, "15M Limit Zone", cost=cost)
         results["trades_limit"] = trades_limit
     if run_m5:
-        results["hybrid_m5"] = summarize_trades(trades_m5, "Hybrid M5 Confirmation")
+        results["hybrid_m5"] = summarize_trades(trades_m5, "Hybrid M5 Confirmation", cost=cost)
         results["trades_m5"] = trades_m5
     return results
 
@@ -433,7 +412,7 @@ def _print_summary(res: dict):
         if key not in res:
             continue
         s = res[key]
-        print(f"\n=== {s['mode']} ===")
+        print(f"\n=== {s['mode']} (Spread ${s['spread_usd']:.2f} | Slippage ${s['slippage_usd']:.2f}) ===")
         print(
             f"Sinyal: {s['total_signals']} | Filled: {s['filled_count']} ({s['fill_rate_pct']}%) | "
             f"Closed: {s['closed_count']} | Win: {s['wins']} | Loss: {s['losses']}"
@@ -448,6 +427,8 @@ def _print_summary(res: dict):
         )
         if s["by_session"]:
             print("Per Sesi:", s["by_session"])
+        if s.get("by_grade"):
+            print("Per Grade:", s["by_grade"])
 
 
 def main():
@@ -458,12 +439,16 @@ def main():
     parser.add_argument("--csv-1d", help="Opsional: Path CSV/JSON candle 1D")
     parser.add_argument("--mode", choices=["both", "limit_15m", "hybrid_m5"], default="both")
     parser.add_argument("--warmup", type=int, default=120, help="Jumlah bar 15M pemanasan awal")
+    parser.add_argument("--spread", type=float, default=DEFAULT_COST.spread, help="Spread broker USD/oz (default Exness)")
+    parser.add_argument("--slippage", type=float, default=DEFAULT_COST.slippage, help="Slippage stop order USD/oz")
     parser.add_argument("--self-test", action="store_true", help="Jalankan simulasi pada dataset sintetis")
     args = parser.parse_args()
 
+    cost = CostModel(spread=args.spread, slippage=args.slippage)
+
     if args.self_test:
         df_15m, df_5m = build_self_test_datasets()
-        res = run_backtest(df_15m, df_5m=df_5m, mode="both", warmup_bars=120)
+        res = run_backtest(df_15m, df_5m=df_5m, mode="both", warmup_bars=120, cost=cost)
         _print_summary(res)
         return
 
@@ -475,7 +460,15 @@ def main():
     df_4h = load_ohlc_file(args.csv_4h) if args.csv_4h else None
     df_1d = load_ohlc_file(args.csv_1d) if args.csv_1d else None
 
-    res = run_backtest(df_15m, df_5m=df_5m, df_4h=df_4h, df_1d=df_1d, mode=args.mode, warmup_bars=args.warmup)
+    res = run_backtest(
+        df_15m,
+        df_5m=df_5m,
+        df_4h=df_4h,
+        df_1d=df_1d,
+        mode=args.mode,
+        warmup_bars=args.warmup,
+        cost=cost,
+    )
     _print_summary(res)
 
 

@@ -1,9 +1,51 @@
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime
 
 from ict_time import WIB_TZ, ensure_utc, get_current_session, is_in_ict_killzone
+
+_HTML_TAG_RE = re.compile(r"<(/?)(b|i|u|s|code|pre)\b[^>]*>", re.IGNORECASE)
+
+
+def truncate_telegram_html(message: str, limit: int = 4090) -> str:
+    """
+    Memotong pesan HTML Telegram secara aman tanpa membelah tag (<pre>, <b>, dll.)
+    atau HTML entity agar Telegram tidak membalas HTTP 400.
+    """
+    if len(message) <= limit:
+        return message
+
+    suffix = "\n…"
+    lines = message.splitlines(keepends=True)
+    kept: list[str] = []
+    open_stack: list[str] = []
+    cur_len = 0
+
+    for line in lines:
+        closing_reserve = sum(len(t) + 3 for t in open_stack) + len(suffix) + 20
+        if cur_len + len(line) + closing_reserve > limit:
+            break
+        kept.append(line)
+        cur_len += len(line)
+        for m in _HTML_TAG_RE.finditer(line):
+            is_close = bool(m.group(1))
+            tag = m.group(2).lower()
+            if not is_close:
+                open_stack.append(tag)
+            elif open_stack and open_stack[-1] == tag:
+                open_stack.pop()
+
+    if not kept:
+        # Fallback baris tunggal super panjang: strip tag agar tidak pernah invalid HTML
+        plain = re.sub(r"<[^>]+>", "", message)
+        return plain[: max(0, limit - len(suffix))] + suffix
+
+    body = "".join(kept).rstrip() + suffix
+    for tag in reversed(open_stack):
+        body += f"</{tag}>"
+    return body[:limit]
 
 
 def build_poi_alert(pair: str, setup: dict, now_utc: datetime | None = None) -> str:
@@ -12,6 +54,7 @@ def build_poi_alert(pair: str, setup: dict, now_utc: datetime | None = None) -> 
     fib_tag = setup.get("fib_tag") or setup.get("fib_info", "-")
     fib_ext = setup.get("fib_ext")
     limit_zone = setup.get("limit_zone") or setup.get("entry_val", "-")
+    rr_edge = setup.get("rr_edge")
 
     plan_lines = [
         f"POI FVG : {setup['fvg_zone']}",
@@ -25,9 +68,13 @@ def build_poi_alert(pair: str, setup: dict, now_utc: datetime | None = None) -> 
         f"TP 1    : {setup['tp1']}",
         f"TP 2    : {setup['tp2']}",
     ])
+    if rr_edge:
+        plan_lines.append(f"RR Tepi : {rr_edge}")
     plan_block = html.escape("\n".join(plan_lines))
 
     badges = []
+    if setup.get("counter_htf"):
+        badges.append("⚠️ HIGH RISK (COUNTER-HTF 4H)")
     if setup.get("in_silver_bullet"):
         badges.append("🎯 SILVER BULLET")
     if setup.get("in_ny_pre_news"):
@@ -60,6 +107,8 @@ def build_m5_execution_alert(pair: str, m5_sig: dict, now_utc: datetime | None =
     plan_block = html.escape("\n".join(plan_lines))
 
     badges = []
+    if m5_sig.get("counter_htf"):
+        badges.append("⚠️ HIGH RISK (COUNTER-HTF 4H)")
     if m5_sig.get("in_silver_bullet"):
         badges.append("🎯 SILVER BULLET")
     if m5_sig.get("in_ny_pre_news"):
@@ -90,24 +139,65 @@ def build_lifecycle_alert(ev: dict, digits: int = 2, now_utc: datetime | None = 
         "CLOSED_BE": "🛡️ <b>CLOSED BREAKEVEN</b>",
         "CANCELLED_FRONTRUN": "❌ <b>CANCEL SETUP (FRONT-RUN TP1)</b>",
         "CANCELLED_INVALIDATED": "❌ <b>CANCEL SETUP (INVALIDATED)</b>",
+        "CANCELLED_BIAS_FLIP": "🔄 <b>CANCEL SETUP (BIAS HTF BERBALIK)</b>",
         "EXPIRED_KZ": "⏰ <b>SETUP EXPIRED (KILLZONE BERAKHIR)</b>",
     }
     header = icon_map.get(event_type, f"ℹ️ <b>{html.escape(event_type)}</b>")
     kind_lbl = "POI 15M" if ev.get("kind") == "POI" else "Sinyal M5"
 
-    details = (
-        f"ID    : {ev['id']}\n"
-        f"Arah  : {ev['direction']}\n"
-        f"Entry : {float(ev['entry']):.{digits}f}\n"
-        f"SL    : {float(ev['sl']):.{digits}f}\n"
-        f"TP 1  : {float(ev['tp1']):.{digits}f}"
-    )
+    detail_lines = [
+        f"ID    : {ev['id']}",
+        f"Arah  : {ev['direction']}",
+        f"Entry : {float(ev['entry']):.{digits}f}",
+        f"SL    : {float(ev['sl']):.{digits}f}",
+        f"TP 1  : {float(ev['tp1']):.{digits}f}",
+    ]
+    if event_type in ("TP1_HIT", "TP2_HIT", "SL_HIT", "CLOSED_BE") and ev.get("pnl_r") is not None:
+        detail_lines.append(f"PnL   : {float(ev['pnl_r']):+.2f}R")
+    details = "\n".join(detail_lines)
 
     return (
         f"{header} · <b>{html.escape(ev['pair'])}</b> ({kind_lbl})\n"
         f"🕒 <code>{now_wib.strftime('%H:%M')} WIB</code>\n"
         f"<pre>{html.escape(details)}</pre>\n"
         f"📝 <i>{html.escape(str(ev.get('reason', '-')))}</i>"
+    )
+
+
+def build_daily_recap(stats: dict, now_utc: datetime | None = None) -> str:
+    """Rekap harian saat istirahat market (~05:00 WIB / 17:00 NY)."""
+    now_wib = ensure_utc(now_utc).astimezone(WIB_TZ)
+    day_lbl = str(stats.get("trading_day", "-"))
+
+    lines = [
+        f"Sinyal M5 : {stats['sig_total']} total",
+        f"  Valid   : {stats['sig_valid']} (TP2:{stats['sig_tp2']} • TP1:{stats['sig_tp1']} • BE:{stats['sig_be']})",
+        f"  Kena SL : {stats['sig_sl']}",
+        f"  Running : {stats['sig_running']}",
+        f"  Unfilled: {stats['sig_unfilled']} (FR:{stats['sig_frontrun']} • Inv:{stats['sig_invalid']} • Exp:{stats['sig_expired']})",
+        f"Winrate   : {stats['winrate_pct']:.1f}% | Net R: {stats['net_r']:+.2f}R",
+    ]
+    if stats.get("high_risk_total", 0) > 0:
+        lines.append(
+            f"High Risk : {stats['high_risk_total']} (Valid:{stats['high_risk_valid']} • SL:{stats['high_risk_sl']})"
+        )
+    lines.append(
+        f"POI 15M   : {stats['poi_total']} total "
+        f"(M5:{stats['poi_confirmed']} • Inv:{stats['poi_invalid']} • FR:{stats['poi_frontrun']} • Exp:{stats['poi_expired']})"
+    )
+    summary_block = html.escape("\n".join(lines))
+
+    if stats["sig_total"] == 0 and stats["poi_total"] == 0:
+        footer = "Pasar tidak membentuk konfluensi valid pada sesi hari ini."
+    else:
+        footer = "Angka PnL sudah memperhitungkan spread & slippage Exness (Bid/Ask)."
+
+    return (
+        f"📊 <b>REKAP HARIAN XAU/USD · ISTIRAHAT MARKET</b>\n"
+        f"📅 Trading Day <code>{html.escape(day_lbl)}</code> · 🕒 <code>{now_wib.strftime('%H:%M')} WIB</code>\n"
+        f"─────────────────\n"
+        f"<pre>{summary_block}</pre>\n"
+        f"📝 <i>{html.escape(footer)}</i>"
     )
 
 

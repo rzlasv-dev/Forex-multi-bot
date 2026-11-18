@@ -61,6 +61,20 @@ def is_xau_rollover_break(now_utc: datetime | None = None) -> bool:
     return now_ny.weekday() in (0, 1, 2, 3, 6) and now_ny.hour == 17
 
 
+def get_finished_trading_day_for_recap(now_utc: datetime | None = None) -> str | None:
+    """
+    Mengembalikan tanggal trading day (YYYY-MM-DD) yang baru saja selesai
+    saat istirahat market harian (~04:00-05:59 WIB / 17:00-17:59 NY Senin-Kamis)
+    atau saat penutupan Jumat (>= 17:00 NY). Mengembalikan None pada Minggu pre-open.
+    """
+    now_ny = ensure_utc(now_utc).astimezone(NY_TZ)
+    if now_ny.weekday() in (0, 1, 2, 3) and now_ny.hour == 17:
+        return now_ny.date().isoformat()
+    if now_ny.weekday() == 4 and now_ny.hour >= 17:
+        return now_ny.date().isoformat()
+    return None
+
+
 def get_current_session(now_utc: datetime | None = None) -> str:
     now_ny = ensure_utc(now_utc).astimezone(NY_TZ)
     ny_hour = now_ny.hour

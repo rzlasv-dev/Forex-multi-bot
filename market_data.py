@@ -17,7 +17,7 @@ OUTPUTSIZE_5M = 120    # 10 jam M5
 OUTPUTSIZE_4H = 120    # ~20 hari trading 4H
 OUTPUTSIZE_1D = 35     # ~5 minggu Daily
 
-CACHE_TTL_4H = 3600    # 1 jam
+CACHE_TTL_4H = 900     # 15 menit (selaras bar 15M agar BOS 4H tidak telat hingga 1 jam)
 CACHE_TTL_1D = 14400   # 4 jam
 MIN_API_GAP_SECONDS = 1.0
 

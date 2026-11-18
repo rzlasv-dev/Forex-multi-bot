@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
-from ict_time import NY_TZ, ensure_utc, get_trading_day_start_utc
+from ict_time import NY_TZ, ensure_utc, get_trading_day_date_ny, get_trading_day_start_utc
 from market_data import resample_to_1d, resample_to_1h, resample_to_4h, split_closed_and_live
 
 
@@ -89,6 +89,11 @@ def extract_dealing_range(closed_df: pd.DataFrame, atr_ref: float, lookback_bars
     last_bos_idx = None
     origin_val = None
     broken_level = None
+    # BOS hanya dicatat SEKALI per swing, pada bar pertama yang close menembusnya.
+    # (Sebelumnya BOS "terulang" di setiap bar yang close di atas SH lama sehingga
+    #  last_bos_idx bergeser maju dan wick puncak impuls terbuang dari dealing range.)
+    broken_sh_idx: set[int] = set()
+    broken_sl_idx: set[int] = set()
 
     for bar_idx in range(4, len(sub)):
         close_val = float(sub.iloc[bar_idx]["close"])
@@ -97,7 +102,8 @@ def extract_dealing_range(closed_df: pd.DataFrame, atr_ref: float, lookback_bars
 
         if prior_sh:
             sh_idx, sh_val = prior_sh[-1]
-            if close_val > sh_val:
+            if close_val > sh_val and sh_idx not in broken_sh_idx:
+                broken_sh_idx.add(sh_idx)
                 lows_between = [val for idx, val in sl_list if sh_idx <= idx < bar_idx]
                 leg_low = min(lows_between) if lows_between else float(sub.iloc[sh_idx:bar_idx + 1]["low"].min())
                 last_bos_dir = "BULLISH"
@@ -107,7 +113,8 @@ def extract_dealing_range(closed_df: pd.DataFrame, atr_ref: float, lookback_bars
 
         if prior_sl:
             sl_idx, sl_val = prior_sl[-1]
-            if close_val < sl_val:
+            if close_val < sl_val and sl_idx not in broken_sl_idx:
+                broken_sl_idx.add(sl_idx)
                 highs_between = [val for idx, val in sh_list if sl_idx <= idx < bar_idx]
                 leg_high = max(highs_between) if highs_between else float(sub.iloc[sl_idx:bar_idx + 1]["high"].max())
                 last_bos_dir = "BEARISH"
@@ -231,29 +238,27 @@ def extract_liquidity_pools(
     if pdh is not None and pdl is not None:
         pdh_swept = len(current_day_df) > 0 and bool((current_day_df["high"] > pdh).any())
         pdl_swept = len(current_day_df) > 0 and bool((current_day_df["low"] < pdl).any())
-        pools.append({"name": "PDH", "side": "BSL", "price": pdh, "swept": pdh_swept})
-        pools.append({"name": "PDL", "side": "SSL", "price": pdl, "swept": pdl_swept})
+        pools.append({"name": "PDH", "side": "BSL", "price": pdh, "swept": pdh_swept, "formed_at": tday_ts})
+        pools.append({"name": "PDL", "side": "SSL", "price": pdl, "swept": pdl_swept, "formed_at": tday_ts})
 
     # 2. PWH / PWL dari Daily
+    # Kunci minggu = (label candle + 1 hari) agar candle Minggu malam (pembukaan minggu BARU,
+    # berlabel tanggal Minggu UTC / 17:00 NY) masuk ke minggu baru, bukan "minggu lalu".
     if df_1d is not None and len(df_1d) >= 5:
         closed_1d, _, _ = split_closed_and_live(df_1d, 1440, now_utc)
         if len(closed_1d) > 0:
-            iso_cal = closed_1d["datetime"].dt.isocalendar()
-            curr_iso = now_ny.isocalendar()
-            prev_week_mask = (iso_cal["year"] < curr_iso.year) | (
-                (iso_cal["year"] == curr_iso.year) & (iso_cal["week"] < curr_iso.week)
-            )
+            wk_cal = (closed_1d["datetime"] + pd.Timedelta(days=1)).dt.isocalendar()
+            yw = wk_cal["year"].astype(int) * 100 + wk_cal["week"].astype(int)
+            curr_iso = get_trading_day_date_ny(now_utc).isocalendar()
+            curr_yw = int(curr_iso[0]) * 100 + int(curr_iso[1])
+            prev_week_mask = yw < curr_yw
             prev_week_df = closed_1d[prev_week_mask]
             if len(prev_week_df) > 0:
-                last_yw = prev_week_df[["datetime"]].copy()
-                last_yw["yw"] = (
-                    prev_week_df["datetime"].dt.isocalendar()["year"].astype(int) * 100
-                    + prev_week_df["datetime"].dt.isocalendar()["week"].astype(int)
-                )
-                target_yw = int(last_yw["yw"].max())
-                pw_slice = prev_week_df[last_yw["yw"] == target_yw]
+                target_yw = int(yw[prev_week_mask].max())
+                pw_slice = prev_week_df[yw[prev_week_mask] == target_yw]
                 pwh = float(pw_slice["high"].max())
                 pwl = float(pw_slice["low"].min())
+                pw_formed = pd.Timestamp(pw_slice["datetime"].max()) + pd.Timedelta(days=1)
                 curr_week_df = closed_1d[~prev_week_mask]
                 pwh_swept = (len(curr_week_df) > 0 and bool((curr_week_df["high"] > pwh).any())) or (
                     len(current_day_df) > 0 and bool((current_day_df["high"] > pwh).any())
@@ -261,10 +266,10 @@ def extract_liquidity_pools(
                 pwl_swept = (len(curr_week_df) > 0 and bool((curr_week_df["low"] < pwl).any())) or (
                     len(current_day_df) > 0 and bool((current_day_df["low"] < pwl).any())
                 )
-                pools.append({"name": "PWH", "side": "BSL", "price": pwh, "swept": pwh_swept})
-                pools.append({"name": "PWL", "side": "SSL", "price": pwl, "swept": pwl_swept})
+                pools.append({"name": "PWH", "side": "BSL", "price": pwh, "swept": pwh_swept, "formed_at": pw_formed})
+                pools.append({"name": "PWL", "side": "SSL", "price": pwl, "swept": pwl_swept, "formed_at": pw_formed})
 
-    # 3. Asia Range (19:00 - 23:59 NY), aktif setelah 00:00 NY
+    # 3. Asia Range (19:00 - 23:59 NY), aktif setelah 00:00 NY (formed_at = 00:00 NY)
     if 0 <= now_ny.hour < 17 and len(current_day_df) > 0:
         asia_df = current_day_df[current_day_df["_ny_hour"] >= 19]
         if len(asia_df) >= 4:
@@ -273,10 +278,11 @@ def extract_liquidity_pools(
             post_asia = current_day_df[current_day_df["_ny_hour"] < 17]
             asia_h_swept = len(post_asia) > 0 and bool((post_asia["high"] > asia_h).any())
             asia_l_swept = len(post_asia) > 0 and bool((post_asia["low"] < asia_l).any())
-            pools.append({"name": "ASIA_HIGH", "side": "BSL", "price": asia_h, "swept": asia_h_swept})
-            pools.append({"name": "ASIA_LOW", "side": "SSL", "price": asia_l, "swept": asia_l_swept})
+            asia_formed = tday_ts + pd.Timedelta(hours=7)
+            pools.append({"name": "ASIA_HIGH", "side": "BSL", "price": asia_h, "swept": asia_h_swept, "formed_at": asia_formed})
+            pools.append({"name": "ASIA_LOW", "side": "SSL", "price": asia_l, "swept": asia_l_swept, "formed_at": asia_formed})
 
-    # 4. London Range (02:00 - 04:59 NY), aktif setelah 05:00 NY
+    # 4. London Range (02:00 - 04:59 NY), aktif setelah 05:00 NY (formed_at = 05:00 NY)
     if 5 <= now_ny.hour < 17 and len(current_day_df) > 0:
         ldn_df = current_day_df[(current_day_df["_ny_hour"] >= 2) & (current_day_df["_ny_hour"] < 5)]
         if len(ldn_df) >= 4:
@@ -285,10 +291,12 @@ def extract_liquidity_pools(
             post_ldn = current_day_df[(current_day_df["_ny_hour"] >= 5) & (current_day_df["_ny_hour"] < 17)]
             ldn_h_swept = len(post_ldn) > 0 and bool((post_ldn["high"] > ldn_h).any())
             ldn_l_swept = len(post_ldn) > 0 and bool((post_ldn["low"] < ldn_l).any())
-            pools.append({"name": "LONDON_HIGH", "side": "BSL", "price": ldn_h, "swept": ldn_h_swept})
-            pools.append({"name": "LONDON_LOW", "side": "SSL", "price": ldn_l, "swept": ldn_l_swept})
+            ldn_formed = tday_ts + pd.Timedelta(hours=12)
+            pools.append({"name": "LONDON_HIGH", "side": "BSL", "price": ldn_h, "swept": ldn_h_swept, "formed_at": ldn_formed})
+            pools.append({"name": "LONDON_LOW", "side": "SSL", "price": ldn_l, "swept": ldn_l_swept, "formed_at": ldn_formed})
 
     # 5. Equal Highs / Equal Lows (EQH / EQL) dari 1H confirmed swings
+    #    formed_at = close bar konfirmasi fractal kedua (i2 + 2 bar kanan)
     if df_1h is None:
         df_1h = resample_to_1h(df_15m, now_utc=now_utc)
     closed_1h, _, _ = split_closed_and_live(df_1h, 60, now_utc)
@@ -304,7 +312,8 @@ def extract_liquidity_pools(
                 if i2 - i1 >= 2 and abs(h1 - h2) <= tol:
                     level = max(h1, h2)
                     if i2 + 1 >= len(closed_1h) or not (closed_1h.iloc[i2 + 1:]["high"] > level).any():
-                        pools.append({"name": "EQH", "side": "BSL", "price": level, "swept": False})
+                        eq_formed = pd.Timestamp(closed_1h.iloc[i2]["datetime"]) + pd.Timedelta(hours=3)
+                        pools.append({"name": "EQH", "side": "BSL", "price": level, "swept": False, "formed_at": eq_formed})
                         break
 
         for idx_pos in range(len(sl_1h) - 1):
@@ -314,7 +323,8 @@ def extract_liquidity_pools(
                 if i2 - i1 >= 2 and abs(l1 - l2) <= tol:
                     level = min(l1, l2)
                     if i2 + 1 >= len(closed_1h) or not (closed_1h.iloc[i2 + 1:]["low"] < level).any():
-                        pools.append({"name": "EQL", "side": "SSL", "price": level, "swept": False})
+                        eq_formed = pd.Timestamp(closed_1h.iloc[i2]["datetime"]) + pd.Timedelta(hours=3)
+                        pools.append({"name": "EQL", "side": "SSL", "price": level, "swept": False, "formed_at": eq_formed})
                         break
 
     by_name = {}

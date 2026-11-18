@@ -7,6 +7,7 @@ import pandas as pd
 from htf_engine import extract_confirmed_swings, find_fractals
 from ict_time import ensure_utc, get_ict_window_info
 from market_data import split_closed_and_live
+from risk_config import MAX_FVG_FROM_ORIGIN_BARS_15M, SPREAD_USD
 
 # Parameter Displacement & FVG 15M terkalibrasi untuk XAU/USD
 DISPLACEMENT_ATR_MULT_15M = 0.90
@@ -472,7 +473,7 @@ def scan_15m_poi(
     def _scan_direction(direction: str) -> dict | None:
         is_bull = direction == "BULLISH"
         session_levels = [
-            (p["name"], p["price"])
+            (p["name"], p["price"], p.get("formed_at"))
             for p in liq_pools
             if p["side"] == ("SSL" if is_bull else "BSL")
         ]
@@ -483,6 +484,7 @@ def scan_15m_poi(
         for origin_idx in range(scan_start, last_bar_idx - 1):
             row_o = closed_df.iloc[origin_idx]
             origin_ext = float(row_o["low"]) if is_bull else float(row_o["high"])
+            origin_ts = pd.Timestamp(row_o["datetime"])
 
             # Pastikan origin adalah titik ekstrem lokal minimal terhadap tetangga langsung
             prev_ext = float(closed_df.iloc[origin_idx - 1]["low" if is_bull else "high"])
@@ -504,9 +506,13 @@ def scan_15m_poi(
             )
 
             # Cek 1: Liquidity Sweep terhadap SSL/BSL (15M Swing atau Session Pool)
+            # Pool hanya sah disapu bila level tersebut SUDAH terbentuk saat bar origin terjadi
+            # (mencegah "sweep" London Low oleh bar Asia yang terjadi sebelum London dibuka).
             swept_names: list[str] = []
             swept_levels: list[tuple[str, float]] = []
-            for p_name, p_val in session_levels:
+            for p_name, p_val, p_formed in session_levels:
+                if p_formed is not None and origin_ts < pd.Timestamp(p_formed):
+                    continue
                 if (is_bull and origin_ext < p_val) or (not is_bull and origin_ext > p_val):
                     swept_levels.append((p_name, p_val))
             if prior_swings:
@@ -561,6 +567,9 @@ def scan_15m_poi(
             for i in range(max(0, origin_idx - 1), last_bar_idx - 1):
                 if (i + 1) < origin_idx:
                     continue
+                # Displacement (c2) harus dekat dengan origin agar FVG benar-benar lahir dari leg sweep ini
+                if (i + 1) - origin_idx > MAX_FVG_FROM_ORIGIN_BARS_15M:
+                    break
                 c1 = closed_df.iloc[i]
                 c2 = closed_df.iloc[i + 1]
                 c3 = closed_df.iloc[i + 2]
@@ -626,10 +635,14 @@ def scan_15m_poi(
                     continue
 
                 after_fvg = closed_df.iloc[i + 3:]
+                fill_edge = fib_eval["limit_high"] if is_bull else fib_eval["limit_low"]
                 if is_bull:
                     if len(after_fvg) > 0 and ((after_fvg["close"] < fvg_bot).any() or (after_fvg["low"] <= structural_ext).any()):
                         continue
                     if live_close < fvg_bot or live_low <= structural_ext:
+                        continue
+                    # Harga sudah masuk Limit Zone sebelum alert -> setup telat, skip (Q4)
+                    if (len(after_fvg) > 0 and (after_fvg["low"] <= fill_edge).any()) or (has_live_candle and live_low <= fill_edge):
                         continue
                     sl_price = structural_ext - (SL_ATR_BUFFER_15M * atr)
                     entry_price = fib_eval["optimal_entry"]
@@ -641,7 +654,10 @@ def scan_15m_poi(
                         continue
                     if live_close > fvg_top or live_high >= structural_ext:
                         continue
-                    sl_price = structural_ext + (SL_ATR_BUFFER_15M * atr)
+                    if (len(after_fvg) > 0 and (after_fvg["high"] >= fill_edge).any()) or (has_live_candle and live_high >= fill_edge):
+                        continue
+                    # SL SELL tereksekusi di harga ASK -> tambahkan spread broker
+                    sl_price = structural_ext + (SL_ATR_BUFFER_15M * atr) + SPREAD_USD
                     entry_price = fib_eval["optimal_entry"]
                     risk = sl_price - entry_price
                     if risk <= 0 or live_close >= sl_price:
@@ -653,11 +669,16 @@ def scan_15m_poi(
                 ):
                     continue
 
+                # Filter RR & pemilihan TP memakai tepi fill TERBURUK (sentuhan pertama limit zone),
+                # bukan harga optimal, agar RR yang dikirim tetap valid untuk trader yang terisi di tepi zona.
+                edge_risk = (fill_edge - sl_price) if is_bull else (sl_price - fill_edge)
+                if edge_risk <= 0:
+                    continue
                 c3_ext = float(c3["high"]) if is_bull else float(c3["low"])
                 targets = _select_targets(
                     direction=direction,
-                    entry_price=entry_price,
-                    risk=risk,
+                    entry_price=fill_edge,
+                    risk=edge_risk,
                     min_rr=MIN_RR_TP1_15M,
                     is_bos_cont=(bos_cont and not valid_sweep),
                     last_closed_close=float(last_closed["close"]),
@@ -670,7 +691,6 @@ def scan_15m_poi(
                     continue
                 tp1_price, tp1_label, tp2_price, tp2_label = targets
 
-                fill_edge = fib_eval["limit_high"] if is_bull else fib_eval["limit_low"]
                 if _is_front_run(after_fvg, live_candle, has_live_candle, fill_edge, tp1_price, direction):
                     continue
 
@@ -708,6 +728,8 @@ def scan_15m_poi(
                         "limit_high": fib_eval["limit_high"],
                         "sl_price": sl_price,
                         "risk": risk,
+                        "fill_edge": fill_edge,
+                        "edge_risk": edge_risk,
                         "tp1_price": tp1_price,
                         "tp1_label": tp1_label,
                         "tp2_price": tp2_price,
@@ -744,6 +766,9 @@ def scan_15m_poi(
 
     rr_tp1 = abs(tp1_price - entry_price) / risk
     rr_tp2 = abs(tp2_price - entry_price) / risk
+    edge_risk = best["edge_risk"]
+    rr_tp1_edge = abs(tp1_price - best["fill_edge"]) / edge_risk
+    rr_tp2_edge = abs(tp2_price - best["fill_edge"]) / edge_risk
     sl_pips = int(round(risk / pip_size))
     tp1_pips = int(round(abs(tp1_price - entry_price) / pip_size))
     tp2_pips = int(round(abs(tp2_price - entry_price) / pip_size))
@@ -753,11 +778,19 @@ def scan_15m_poi(
     in_htf_pd = htf_ctx["in_htf_bull_pd"] if is_bull else htf_ctx["in_htf_bear_pd"]
     has_session_sweep = any(n in ("PDL", "PDH", "ASIA_LOW", "ASIA_HIGH", "LONDON_LOW", "LONDON_HIGH", "EQL", "EQH") for n in best["swept_names"])
 
+    # Setup melawan arah struktur 4H tetap dikirim, tetapi diturunkan ke Grade B + label HIGH RISK
+    bias_4h = htf_ctx.get("bias_4h", "CONSOLIDATION")
+    counter_htf = bias_4h in ("BULLISH", "BEARISH") and bias_4h != direction
+
     is_aplus = fib_eval["has_golden"] and (
         htf_aligned_zone or in_htf_pd or has_session_sweep or win_info["in_silver_bullet"]
     )
-    grade_tier = "A+" if is_aplus else ("A" if fib_eval["has_golden"] else "B-Grade ⚠️")
+    if counter_htf:
+        grade_tier = "B • ⚠️ HIGH RISK (Counter-HTF 4H)"
+    else:
+        grade_tier = "A+" if is_aplus else ("A" if fib_eval["has_golden"] else "B-Grade ⚠️")
     grade = f"{grade_tier} {win_info['kz_label']}"
+    grade_key = "B" if counter_htf else ("A+" if is_aplus else ("A" if fib_eval["has_golden"] else "B"))
 
     sweep_desc = ", ".join(dict.fromkeys(best["swept_names"])) if best["swept_names"] else "15M Swing"
     ob_tag = " + OB" if best["has_ob"] else ""
@@ -765,6 +798,8 @@ def scan_15m_poi(
         model_tag = f"Sweep ({sweep_desc}) @ {best['structural_ext']:.{digits}f} + CISD/MSS{ob_tag}"
     else:
         model_tag = f"15M BOS Continuation + FVG{ob_tag} (SL @ {best['structural_ext']:.{digits}f})"
+    if counter_htf:
+        model_tag += f" | Melawan bias 4H {bias_4h}"
 
     prefix = "BUY" if is_bull else "SELL"
     emoji = "🟢" if is_bull else "🔴"
@@ -780,12 +815,16 @@ def scan_15m_poi(
         "raw_direction": direction,
         "direction": f"{prefix} POI / LIMIT {emoji}",
         "grade": grade,
+        "grade_key": grade_key,
+        "counter_htf": counter_htf,
         "order": f"{prefix} POI {emoji} [{grade}]",
         "entry_val": f"{entry_price:.{digits}f}",
         "entry_price": entry_price,
         "limit_low": best["limit_low"],
         "limit_high": best["limit_high"],
         "limit_zone": limit_zone_str,
+        "fill_edge": best["fill_edge"],
+        "rr_edge": f"TP1 1:{rr_tp1_edge:.1f}R • TP2 1:{rr_tp2_edge:.1f}R (jika terisi di {best['fill_edge']:.{digits}f})",
         "fvg_bot": best["fvg_bot"],
         "fvg_top": best["fvg_top"],
         "fvg_zone": f"{best['fvg_bot']:.{digits}f} - {best['fvg_top']:.{digits}f}",
@@ -918,6 +957,9 @@ def scan_m5_confirmation(
                 continue
 
             ce_5m = (fvg_bot + fvg_top) / 2.0
+            # Harga sudah menyentuh entry M5 sebelum alert dikirim -> skip (Q4 / anti phantom fill)
+            if (len(after_fvg) > 0 and (after_fvg["low"] <= ce_5m).any()) or (has_live_5m and live_low <= ce_5m):
+                continue
             if _is_fvg_already_used(
                 closed_5m, after_fvg, live_5m, has_live_5m,
                 fvg_bot, fvg_top, ce_5m, atr_5m, "BULLISH",
@@ -957,13 +999,16 @@ def scan_m5_confirmation(
                 continue
 
             ce_5m = (fvg_bot + fvg_top) / 2.0
+            if (len(after_fvg) > 0 and (after_fvg["high"] >= ce_5m).any()) or (has_live_5m and live_high >= ce_5m):
+                continue
             if _is_fvg_already_used(
                 closed_5m, after_fvg, live_5m, has_live_5m,
                 fvg_bot, fvg_top, ce_5m, atr_5m, "BEARISH",
             ):
                 continue
 
-            sl_m5 = min(poi_sl, tap_extreme + (SL_ATR_BUFFER_5M * atr_5m))
+            # SL SELL tereksekusi di harga ASK -> tambahkan spread broker
+            sl_m5 = min(poi_sl, tap_extreme + (SL_ATR_BUFFER_5M * atr_5m) + SPREAD_USD)
             risk_m5 = sl_m5 - ce_5m
             if risk_m5 <= 0 or live_close >= sl_m5:
                 continue
@@ -985,6 +1030,17 @@ def scan_m5_confirmation(
 
         prefix = "BUY" if is_bull else "SELL"
         emoji = "🟢" if is_bull else "🔴"
+        counter_htf = bool(poi.get("counter_htf"))
+        if counter_htf:
+            m5_grade = f"B • ⚠️ HIGH RISK (Counter-HTF 4H) • M5 Confirmation • {win_info['kz_label']}"
+            m5_grade_key = "B"
+        else:
+            m5_grade = f"A+ M5 Confirmation • {win_info['kz_label']}"
+            m5_grade_key = "A+"
+
+        note = f"Tap POI 15M ({zone_low:.{digits}f}-{zone_high:.{digits}f}) → M5 CISD/MSS + FVG"
+        if counter_htf:
+            note += " | ⚠️ HIGH RISK (Counter-HTF 4H)"
 
         best_m5 = {
             "has_setup": True,
@@ -993,7 +1049,9 @@ def scan_m5_confirmation(
             "signal_id": f"{pair}_M5_{'BULL' if is_bull else 'BEAR'}_{c2_id}",
             "raw_direction": direction,
             "direction": f"{prefix} LIMIT M5 SNIPER {emoji}",
-            "grade": f"A+ M5 Confirmation • {win_info['kz_label']}",
+            "grade": m5_grade,
+            "grade_key": m5_grade_key,
+            "counter_htf": counter_htf,
             "entry_price": ce_5m,
             "entry_val": f"{ce_5m:.{digits}f}",
             "fvg_bot": fvg_bot,
@@ -1011,7 +1069,7 @@ def scan_m5_confirmation(
             "in_ny_pre_news": win_info["in_ny_pre_news"],
             "created_at": c3["datetime"].isoformat(),
             "htf_info": poi.get("htf_info", "-"),
-            "note": f"Tap POI 15M ({zone_low:.{digits}f}-{zone_high:.{digits}f}) → M5 CISD/MSS + FVG",
+            "note": note,
         }
 
     return best_m5
