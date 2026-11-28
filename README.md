@@ -10,6 +10,15 @@ Sistem sinyal trading otomatis untuk **XAU/USD** dengan arsitektur **ICT Top-Dow
 - **Shared Execution State Machine & Lifecycle (`trade_sim.py`, `lifecycle.py`)**: State machine Bid/Ask tunggal (default **Exness XAU/USD**: spread `$0.25/oz`, slippage `$0.05/oz`) dipakai bersama oleh live engine & backtester untuk `ENTRY_FILLED`, `TP1_HIT`, `TP2_HIT`, `SL_HIT`, `CLOSED_BE`, `CANCELLED_FRONTRUN`, `CANCELLED_INVALIDATED`, `CANCELLED_BIAS_FLIP`, dan `EXPIRED_KZ`, dengan proteksi anti *phantom fill* berbasis `sent_at`.
 - **Walk-Forward Backtester (`backtest.py`)**: Perbandingan historis *zero-lookahead* antara mode `15M Limit Zone` vs `Hybrid M5 Confirmation` lengkap dengan simulasi spread/slippage (`--spread`, `--slippage`) dan breakdown per sesi & grade.
 
+## Perbaikan Frekuensi Sinyal
+- **Sentuhan Limit Zone bukan lagi alasan buang otomatis**: bila harga masih di dalam zona → alert `⚡ IN_ZONE` (fill = harga sekarang); bila baru memantul tipis (≤ `0.8 ATR`) → `↩️ RETEST`; hanya dibuang bila harga sudah lari.
+- **Scan dua arah**: setup searah bias 1H mendapat bonus skor; setup berlawanan bias 1H atau saat HTF `CONSOLIDATION` tetap dikirim sebagai **Grade B**.
+- **Bias flip hanya dari struktur 4H** (bukan wick live 1H), dan POI counter-4H tidak dibatalkan oleh flip.
+- **POI hidup lintas Killzone**: kedaluwarsa setelah `POI_TTL_MINUTES` (default 240) sejak c3 tutup atau saat rollover 17:00 NY; Limit M5 `PENDING` setelah `SIGNAL_PENDING_TTL_MINUTES` (default 120). Konfirmasi M5 dipantau juga di luar Killzone selama POI aktif.
+- **Fallback TP model sweep**: Fib -0.272 atau proyeksi 2R bila tidak ada DOL nyata ≥ 1.4R.
+- **Funnel counter**: setiap hasil scan memuat `reject_stats` dan log `[FUNNEL]` dicetak tiap ~30 menit di Killzone untuk melihat filter mana yang paling banyak menolak kandidat.
+- Usia POI segar `6 → 12` bar 15M, usia FVG M5 `4 → 6` bar.
+
 ## Struktur Modul
 - `bot.py` — Entrypoint utama loop 5,5 jam, retry Telegram aman, rekap harian saat rollover, & relay GitHub Actions.
 - `risk_config.py` — Konfigurasi biaya eksekusi broker (`SPREAD_USD`, `SLIPPAGE_USD`), batas jarak FVG-origin, dan retensi jurnal harian.
@@ -44,3 +53,5 @@ Pastikan secrets berikut terpasang pada repository GitHub:
 Opsional (env override di `risk_config.py`):
 - `SPREAD_USD` — Spread rata-rata XAU/USD dalam USD/oz (default: `0.25` untuk Exness Standard; sesuaikan mis. `0.15` untuk Pro / `0.10` untuk Raw Spread)
 - `SLIPPAGE_USD` — Estimasi slippage stop order dalam USD/oz (default: `0.05`)
+- `POI_TTL_MINUTES` — Masa hidup POI 15M menunggu konfirmasi M5 (default: `240`)
+- `SIGNAL_PENDING_TTL_MINUTES` — Masa hidup Limit M5 yang belum terisi (default: `120`)

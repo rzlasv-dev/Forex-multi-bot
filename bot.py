@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections import Counter
 import signal
 import threading
 import time
@@ -87,6 +88,7 @@ OFFHOURS_CHECK_INTERVAL = 900        # 15 menit di luar Killzone (hemat kuota AP
 TELEGRAM_MAX_RETRIES = 3
 
 STOP_EVENT = threading.Event()
+FUNNEL_LOG_EVERY_CYCLES = 6           # cetak ringkasan funnel penolakan ~tiap 30 menit di Killzone
 HTTP_SESSION = create_http_session()
 DATA_CLIENT = TwelveDataClient(api_key=TWELVE_API_KEY, session=HTTP_SESSION)
 
@@ -229,6 +231,8 @@ def main():
         last_reported_block = None
 
     first_cycle = True
+    funnel_totals: Counter = Counter()
+    funnel_cycles = 0
 
     print(
         f"XAU/USD ICT Hybrid Engine dimulai pada {init_utc.strftime('%Y-%m-%d %H:%M:%S')} UTC "
@@ -317,9 +321,9 @@ def main():
                 htf_ctx = analyze_htf_narrative(df_15m, df_4h=df_4h, df_1d=df_1d, now_utc=now_utc)
                 htf_cache[pair] = htf_ctx
 
-                # Fetch 5min secara selektif hanya saat Killzone dan ada pantauan POI/Sinyal
+                # Fetch 5min selama ada pantauan POI/Sinyal (POI kini hidup lintas Killzone berbasis TTL)
                 df_5m = None
-                if in_kz and (has_watching_pois(state, pair) or has_open_signals(state, pair)):
+                if has_watching_pois(state, pair) or has_open_signals(state, pair):
                     df_5m = fetch_twelve_data(cfg["symbol"], "5min", OUTPUTSIZE_5M)
 
                 # Evaluasi Lifecycle POI & Sinyal Aktif (Cancel Front-run / Invalid / Bias Flip / Expired / Fill / TP / SL)
@@ -330,7 +334,8 @@ def main():
                     df_5m,
                     win_info,
                     now_utc=now_utc,
-                    htf_bias=htf_ctx.get("bias"),
+                    # Bias flip memakai struktur 4H (stabil), bukan bias 1H yang bisa berbalik karena wick live
+                    htf_bias=htf_ctx.get("bias_4h"),
                 )
                 for ev in lc_events:
                     send_telegram(build_lifecycle_alert(ev, digits=cfg["digits"], now_utc=now_utc))
@@ -340,6 +345,12 @@ def main():
                 # Stage 1: Scan 15M POI (hanya register jika Telegram berhasil dikirim)
                 setup = generate_trade_setup(pair, df_15m, cfg, now_utc=now_utc, htf_ctx=htf_ctx)
                 setups_cache[pair] = setup
+                if in_kz:
+                    funnel_totals.update(setup.get("reject_stats") or {})
+                    funnel_cycles += 1
+                    if funnel_cycles % FUNNEL_LOG_EVERY_CYCLES == 0 and funnel_totals:
+                        top = ", ".join(f"{k}={v}" for k, v in funnel_totals.most_common(8))
+                        print(f"[FUNNEL] Penolakan kandidat 15M ({funnel_cycles} siklus KZ): {top}")
 
                 setup_id = setup.get("setup_id")
                 triggered = state.get("triggered_setups", [])
@@ -351,8 +362,8 @@ def main():
                     else:
                         print(f"Stage 1 POI 15M gagal terkirim ke Telegram, ditunda: {setup_id}")
 
-                # Stage 2: Scan Konfirmasi M5 pada POI WATCHING_M5
-                if in_kz and has_watching_pois(state, pair):
+                # Stage 2: Scan Konfirmasi M5 pada POI WATCHING_M5 (tidak lagi dibatasi Killzone; POI dibatasi TTL)
+                if has_watching_pois(state, pair):
                     if df_5m is None:
                         ready_for_m5 = any(
                             poi.get("pair") == pair
@@ -423,7 +434,9 @@ def main():
             break
 
         in_kz_now, _ = is_in_ict_killzone()
-        interval = ACTIVE_CHECK_INTERVAL if in_kz_now else OFFHOURS_CHECK_INTERVAL
+        # Tetap pakai interval cepat bila ada POI/sinyal yang dipantau agar konfirmasi M5 tidak terlewat
+        monitoring = has_watching_pois(state) or has_open_signals(state)
+        interval = ACTIVE_CHECK_INTERVAL if (in_kz_now or monitoring) else OFFHOURS_CHECK_INTERVAL
         actual_sleep = get_clock_aligned_sleep(interval, remaining_time)
 
         if actual_sleep > 0:

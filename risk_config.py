@@ -22,3 +22,9 @@ MAX_FVG_FROM_ORIGIN_BARS_15M = 6
 
 # Jumlah hari jurnal harian yang disimpan untuk rekap
 JOURNAL_RETENTION_DAYS = 14
+
+# Masa hidup POI 15M (WATCHING_M5) sejak candle c3 tutup. Sebelumnya POI mati begitu Killzone berganti
+# (POI 04:40 NY mati 20 menit kemudian). Sekarang berbasis waktu + batas rollover 17:00 NY.
+POI_TTL_MINUTES = int(_env_float("POI_TTL_MINUTES", 240))
+# Masa hidup Limit M5 yang belum terisi (PENDING) sejak sinyal terbentuk
+SIGNAL_PENDING_TTL_MINUTES = int(_env_float("SIGNAL_PENDING_TTL_MINUTES", 120))

@@ -7,7 +7,8 @@ import numpy as np
 import pandas as pd
 
 from htf_engine import analyze_htf_narrative
-from ict_time import get_ict_window_info, is_forex_market_closed, is_xau_rollover_break
+from ict_time import get_ict_window_info, get_trading_day_date_ny, is_forex_market_closed, is_xau_rollover_break
+from lifecycle import poi_expiry_reason, signal_expiry_reason
 from market_data import add_indicators, resample_to_1d, resample_to_4h
 from setup_engine import scan_15m_poi, scan_m5_confirmation
 from trade_sim import DEFAULT_COST, OPEN_STATUSES, CostModel, step_trade_bar
@@ -45,11 +46,20 @@ def _step_trade_bar(trade: dict, bar: pd.Series, win_info: dict, cost: CostModel
     if status not in OPEN_STATUSES:
         return
 
-    if status == "PENDING" and win_info["kz_id"] != trade["kz_id"]:
-        trade["status"] = "EXPIRED_KZ"
-        return
+    # Aturan kedaluwarsa sama dengan live lifecycle (TTL + rollover), bukan pergantian Killzone
+    if status == "PENDING":
+        bar_close_utc = pd.Timestamp(bar["datetime"]).to_pydatetime().astimezone(timezone.utc) + timedelta(
+            minutes=int(trade.get("bar_minutes", 5))
+        )
+        if trade.get("kind") == "POI_LIMIT":
+            expired = poi_expiry_reason(trade, bar_close_utc)
+        else:
+            expired = signal_expiry_reason(trade, bar_close_utc)
+        if expired:
+            trade["status"] = "EXPIRED_KZ"
+            return
 
-    bar_ts = bar["datetime"].isoformat()
+    bar_ts = pd.Timestamp(bar["datetime"]).isoformat()
     events = step_trade_bar(
         trade,
         bar_low=float(bar["low"]),
@@ -201,14 +211,14 @@ def run_backtest(
                     if tr["status"] in OPEN_STATUSES:
                         _step_trade_bar(tr, m5_bar, m5_win, cost=cost)
 
-                if not m5_win["in_kz"] or not watching_pois:
+                if not watching_pois:
                     continue
 
                 m5_slice = df_5m[df_5m["datetime"] < pd.Timestamp(m5_close_utc)]
                 for poi_id, poi in list(watching_pois.items()):
                     if poi["status"] != "WATCHING_M5":
                         continue
-                    if m5_win["kz_id"] != poi["kz_id"]:
+                    if poi_expiry_reason(poi, m5_close_utc):
                         poi["status"] = "EXPIRED_KZ"
                         continue
                     # Cek invalidasi POI pada bar M5 berjalan (Bid/Ask konsisten dengan live)
@@ -237,6 +247,9 @@ def run_backtest(
                                 "rr_tp1": rr_tp1,
                                 "rr_tp2": rr_tp2,
                                 "kz_id": m5_sig["kz_id"],
+                                "kind": "M5_SIGNAL",
+                                "created_at": m5_sig["created_at"],
+                                "trading_day": get_trading_day_date_ny(m5_close_utc).isoformat(),
                                 "session_tag": m5_win["session_tag"],
                                 "grade_key": m5_sig.get("grade_key", "A+"),
                                 "counter_htf": bool(m5_sig.get("counter_htf", False)),
@@ -254,10 +267,15 @@ def run_backtest(
         slice_1d = df_1d[df_1d["datetime"] < pd.Timestamp(now_utc)] if df_1d is not None else None
 
         htf_ctx = analyze_htf_narrative(slice_15m, df_4h=slice_4h, df_1d=slice_1d, now_utc=now_utc)
-        # Batalkan POI WATCHING_M5 jika bias HTF berbalik (konsisten dengan live lifecycle)
-        if run_m5 and htf_ctx["bias"] in ("BULLISH", "BEARISH"):
+        # Batalkan POI WATCHING_M5 jika struktur 4H berbalik (konsisten dengan live lifecycle)
+        bias_4h = htf_ctx.get("bias_4h")
+        if run_m5 and bias_4h in ("BULLISH", "BEARISH"):
             for poi in watching_pois.values():
-                if poi["status"] == "WATCHING_M5" and poi["direction"] != htf_ctx["bias"]:
+                if (
+                    poi["status"] == "WATCHING_M5"
+                    and not poi.get("counter_htf")
+                    and poi["direction"] != bias_4h
+                ):
                     poi["status"] = "CANCELLED_BIAS_FLIP"
 
         setup = scan_15m_poi("XAU/USD", slice_15m, htf_ctx, cfg, now_utc=now_utc, require_killzone=True)
@@ -283,6 +301,10 @@ def run_backtest(
                         "rr_tp1": rr_tp1,
                         "rr_tp2": rr_tp2,
                         "kz_id": setup["kz_id"],
+                        "kind": "POI_LIMIT",
+                        "bar_minutes": 15 if df_5m is None else 5,
+                        "c3_ts": setup["c3_ts"],
+                        "trading_day": get_trading_day_date_ny(now_utc).isoformat(),
                         "session_tag": setup["session_tag"],
                         "grade_key": setup.get("grade_key", "A"),
                         "counter_htf": bool(setup.get("counter_htf", False)),
@@ -301,6 +323,7 @@ def run_backtest(
                     "tp2": float(setup["tp2_price"]),
                     "c3_ts": setup["c3_ts"],
                     "kz_id": setup["kz_id"],
+                    "trading_day": get_trading_day_date_ny(now_utc).isoformat(),
                     "htf_info": setup["htf_info"],
                     "grade_key": setup.get("grade_key", "A"),
                     "counter_htf": bool(setup.get("counter_htf", False)),
