@@ -78,16 +78,27 @@ class TestLifecycleAndBacktest(unittest.TestCase):
         )
         self.assertEqual(evs_inv[0]["event"], "CANCELLED_INVALIDATED")
 
-        # 3. Expired karena Killzone berakhir (11:05 NY = 16:05 UTC)
-        state_exp = lifecycle.default_bot_state()
-        state_exp["active_pois"]["XAU/USD_POI_BULL_1"] = _make_poi()
-        win_off = ict_time.get_ict_window_info(datetime(2026, 11, 18, 16, 5, tzinfo=timezone.utc))
         df_ok = pd.DataFrame([
             {"datetime": base_t, "open": 2615.0, "high": 2620.0, "low": 2615.0, "close": 2619.0},
             {"datetime": base_t + timedelta(minutes=15), "open": 2619.0, "high": 2621.0, "low": 2617.0, "close": 2620.0},
         ])
+
+        # 3a. Killzone berakhir (11:05 NY = 16:05 UTC) TIDAK lagi membunuh POI selama TTL belum habis
+        state_alive = lifecycle.default_bot_state()
+        state_alive["active_pois"]["XAU/USD_POI_BULL_1"] = _make_poi()
+        t_off = datetime(2026, 11, 18, 16, 5, tzinfo=timezone.utc)
+        evs_alive = lifecycle.evaluate_lifecycle(
+            state_alive, "XAU/USD", df_ok, None, ict_time.get_ict_window_info(t_off), now_utc=t_off
+        )
+        self.assertEqual(evs_alive, [])
+        self.assertEqual(state_alive["active_pois"]["XAU/USD_POI_BULL_1"]["status"], "WATCHING_M5")
+
+        # 3b. Expired setelah TTL POI (default 240 menit sejak c3 close 13:30 UTC)
+        state_exp = lifecycle.default_bot_state()
+        state_exp["active_pois"]["XAU/USD_POI_BULL_1"] = _make_poi()
+        t_exp = datetime(2026, 11, 18, 17, 45, tzinfo=timezone.utc)
         evs_exp = lifecycle.evaluate_lifecycle(
-            state_exp, "XAU/USD", df_ok, None, win_off, now_utc=datetime(2026, 11, 18, 16, 5, tzinfo=timezone.utc)
+            state_exp, "XAU/USD", df_ok, None, ict_time.get_ict_window_info(t_exp), now_utc=t_exp
         )
         self.assertEqual(evs_exp[0]["event"], "EXPIRED_KZ")
 

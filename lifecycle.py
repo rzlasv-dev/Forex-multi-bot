@@ -8,7 +8,7 @@ import pandas as pd
 
 from ict_time import ensure_utc, get_trading_day_date_ny
 from market_data import sanitize_log, split_closed_and_live
-from risk_config import JOURNAL_RETENTION_DAYS, SPREAD_USD
+from risk_config import JOURNAL_RETENTION_DAYS, POI_TTL_MINUTES, SIGNAL_PENDING_TTL_MINUTES, SPREAD_USD
 from trade_sim import DEFAULT_COST, OPEN_STATUSES, TERMINAL_STATUSES, CostModel, step_trade_bar
 
 MAX_SAVED_SETUPS = 200
@@ -23,6 +23,43 @@ EVENT_REASONS = {
     "CANCELLED_FRONTRUN": "TP1 tersentuh sebelum Limit M5 terisi",
     "CANCELLED_INVALIDATED": "SL ditembus sebelum Entry terisi",
 }
+
+
+def pending_expiry_reason(
+    start_ts,
+    ttl_minutes: int,
+    now_utc: datetime | None = None,
+    trading_day: str | None = None,
+) -> str | None:
+    """
+    Aturan kedaluwarsa bersama (live & backtest) untuk POI WATCHING_M5 dan Limit M5 PENDING:
+    - melewati TTL (menit) sejak start_ts, ATAU
+    - trading day sudah berganti (rollover 17:00 NY).
+    Mengembalikan alasan (str) bila kedaluwarsa, None bila masih aktif.
+    """
+    now_dt = ensure_utc(now_utc)
+    start = pd.Timestamp(start_ts)
+    if start.tzinfo is None:
+        start = start.tz_localize("UTC")
+    start_dt = start.to_pydatetime().astimezone(timezone.utc)
+    if (now_dt - start_dt) > timedelta(minutes=ttl_minutes):
+        return f"Melewati batas waktu {ttl_minutes} menit tanpa konfirmasi/fill"
+    tday = trading_day or get_trading_day_date_ny(start_dt).isoformat()
+    if get_trading_day_date_ny(now_dt).isoformat() != str(tday):
+        return "Trading day berganti (rollover 17:00 NY)"
+    return None
+
+
+def poi_expiry_reason(poi: dict, now_utc: datetime | None = None) -> str | None:
+    c3_close = pd.Timestamp(poi["c3_ts"]) + pd.Timedelta(minutes=15)
+    return pending_expiry_reason(c3_close, POI_TTL_MINUTES, now_utc, poi.get("trading_day"))
+
+
+def signal_expiry_reason(sig: dict, now_utc: datetime | None = None) -> str | None:
+    start = sig.get("created_at") or sig.get("sent_at")
+    if not start:
+        return None
+    return pending_expiry_reason(start, SIGNAL_PENDING_TTL_MINUTES, now_utc, sig.get("trading_day"))
 
 
 def _dedupe_ordered(items) -> list[str]:
@@ -370,6 +407,8 @@ def evaluate_lifecycle(
     cost: CostModel = DEFAULT_COST,
 ) -> list[dict]:
     """
+    Catatan: `htf_bias` sebaiknya bias STRUKTUR 4H (stabil). POI yang sejak awal counter-4H
+    (counter_htf=True) tidak dibatalkan oleh bias flip.
     Mengevaluasi seluruh POI 15M dan Sinyal M5 aktif menggunakan state machine bersama (trade_sim):
     - WATCHING_M5 -> CANCELLED_FRONTRUN / CANCELLED_INVALIDATED / CANCELLED_BIAS_FLIP / EXPIRED_KZ
     - PENDING -> ENTRY_FILLED (+ SL_HIT bila bar sama) / CANCELLED_FRONTRUN / CANCELLED_INVALIDATED / EXPIRED_KZ
@@ -456,13 +495,20 @@ def evaluate_lifecycle(
                     new_status = "CANCELLED_FRONTRUN"
                     reason = "Harga live menyentuh TP1 sebelum mengisi POI"
 
-        if new_status is None and htf_bias in ("BULLISH", "BEARISH") and htf_bias != poi["direction"]:
+        if (
+            new_status is None
+            and not poi.get("counter_htf")
+            and htf_bias in ("BULLISH", "BEARISH")
+            and htf_bias != poi["direction"]
+        ):
             new_status = "CANCELLED_BIAS_FLIP"
-            reason = f"Bias HTF berbalik ke {htf_bias} sebelum konfirmasi M5 terbentuk"
+            reason = f"Struktur HTF 4H berbalik ke {htf_bias} sebelum konfirmasi M5 terbentuk"
 
-        if new_status is None and win_info.get("kz_id") != poi.get("kz_id"):
-            new_status = "EXPIRED_KZ"
-            reason = "Sesi Killzone berakhir sebelum konfirmasi M5 terbentuk"
+        if new_status is None:
+            exp_reason = poi_expiry_reason(poi, now_utc)
+            if exp_reason:
+                new_status = "EXPIRED_KZ"
+                reason = f"POI kedaluwarsa: {exp_reason}"
 
         if new_status:
             poi["status"] = new_status
@@ -565,7 +611,8 @@ def evaluate_lifecycle(
             if sig["status"] in TERMINAL_STATUSES:
                 break
 
-        if sig["status"] == "PENDING" and win_info.get("kz_id") != sig.get("kz_id"):
+        sig_exp_reason = signal_expiry_reason(sig, now_utc) if sig["status"] == "PENDING" else None
+        if sig_exp_reason:
             sig["status"] = "EXPIRED_KZ"
             sig["closed_at"] = now_iso
             _sync_signal_journal(state, sig)
@@ -581,7 +628,7 @@ def evaluate_lifecycle(
                     "tp1": tp1,
                     "tp2": tp2,
                     "pnl_r": 0.0,
-                    "reason": "Sesi Killzone berakhir saat Limit M5 belum terisi",
+                    "reason": f"Limit M5 kedaluwarsa: {sig_exp_reason}",
                 }
             )
 
