@@ -12,6 +12,13 @@ concurrency:
   group: forex-runner-singleton
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
+# GITHUB_TOKEN bawaan dipakai untuk watchdog (baca daftar run) dan relay repository_dispatch.
+# repository_dispatch yang dikirim dengan GITHUB_TOKEN tetap memicu workflow baru (pengecualian resmi GitHub),
+# sehingga relay tidak lagi bergantung pada GH_PAT yang bisa kedaluwarsa (penyebab error 401).
+permissions:
+  contents: write
+  actions: read
+
 jobs:
   run-monitor:
     runs-on: ubuntu-latest
@@ -105,11 +112,25 @@ jobs:
 
       # HANYA pemicu relay jika selesai normal dan bukan cron yang dilewati
       - name: Auto-Relay to Next Runner
+        id: relay
         if: success() && steps.watchdog.outputs.skip != 'true'
+        env:
+          RELAY_TOKEN: ${{ github.token }}
         run: |
           curl --fail --retry 3 --retry-delay 5 -X POST \
             -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${{ secrets.GH_PAT }}" \
+            -H "Authorization: Bearer ${RELAY_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/${{ github.repository }}/dispatches \
             -d '{"event_type":"next-relay"}'
+
+      - name: Notify Relay Failure
+        if: failure() && steps.relay.outcome == 'failure'
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=⚠️ Auto-relay XAU/USD engine gagal (run ${{ github.run_id }}). Bot berhenti sampai cron berikutnya — jalankan workflow manual bila perlu." \
+            > /dev/null || true

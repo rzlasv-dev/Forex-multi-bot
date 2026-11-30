@@ -166,6 +166,17 @@ class TestSignalFrequencyFixes(unittest.TestCase):
         )
         self.assertEqual(targets_bear[1], "Fib -0.272")
 
+    def test_displacement_strong_body_or_wide_range_but_not_news_spike(self):
+        atr = 10.0
+        # Body kuat 0.75 ATR, rasio 0.6 -> displacement
+        self.assertTrue(setup_engine._is_displacement(7.5, 12.5, atr, 0.70, 0.55))
+        # Body hanya 0.65 ATR tapi range lebar 1.3 ATR dan body 50% -> displacement (jalur alternatif)
+        self.assertTrue(setup_engine._is_displacement(6.5, 13.0, atr, 0.70, 0.55))
+        # Candle doji/wick panjang -> bukan displacement
+        self.assertFalse(setup_engine._is_displacement(3.0, 14.0, atr, 0.70, 0.55))
+        # News spike > 3.2 ATR -> ditolak
+        self.assertFalse(setup_engine._is_displacement(30.0, 35.0, atr, 0.70, 0.55))
+
     def test_h_reject_stats_always_present(self):
         htf_ctx = _bull_ctx(self.df)
         off_kz = datetime(2026, 11, 18, 18, 15, tzinfo=timezone.utc)

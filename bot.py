@@ -347,10 +347,12 @@ def main():
                 setups_cache[pair] = setup
                 if in_kz:
                     funnel_totals.update(setup.get("reject_stats") or {})
+                    if setup.get("has_setup"):
+                        funnel_totals["SETUP_FOUND"] += 1
                     funnel_cycles += 1
                     if funnel_cycles % FUNNEL_LOG_EVERY_CYCLES == 0 and funnel_totals:
-                        top = ", ".join(f"{k}={v}" for k, v in funnel_totals.most_common(8))
-                        print(f"[FUNNEL] Penolakan kandidat 15M ({funnel_cycles} siklus KZ): {top}")
+                        top = ", ".join(f"{k}={v}" for k, v in funnel_totals.most_common(14))
+                        print(f"[FUNNEL] Kandidat 15M ({funnel_cycles} siklus KZ): {top}")
 
                 setup_id = setup.get("setup_id")
                 triggered = state.get("triggered_setups", [])
