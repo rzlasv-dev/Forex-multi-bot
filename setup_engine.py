@@ -11,10 +11,14 @@ from market_data import split_closed_and_live
 from risk_config import MAX_FVG_FROM_ORIGIN_BARS_15M, SPREAD_USD
 
 # Parameter Displacement & FVG 15M terkalibrasi untuk XAU/USD
-DISPLACEMENT_ATR_MULT_15M = 0.90
-DISPLACEMENT_BODY_RATIO_15M = 0.60
-MIN_FVG_ATR_MULT_15M = 0.25
+# Dilonggarkan setelah log [FUNNEL] live (30 Nov 2026): 100% kandidat gugur di displacement/FVG
+DISPLACEMENT_ATR_MULT_15M = 0.70
+DISPLACEMENT_BODY_RATIO_15M = 0.55
+MIN_FVG_ATR_MULT_15M = 0.15
 MAX_DISPLACEMENT_ATR_MULT = 3.20  # Pelindung news spike (CPI/NFP/FOMC)
+# Jalur displacement alternatif: candle berrange lebar (>= 1.2 ATR) dengan body >= 50% range
+DISPLACEMENT_ALT_RANGE_ATR = 1.20
+DISPLACEMENT_ALT_BODY_RATIO = 0.50
 SL_ATR_BUFFER_15M = 0.35
 POI_SCAN_BARS_15M = 24            # 6 jam (menghindari bug "Vanishing Sweep")
 MAX_POI_AGE_BARS_15M = 12         # 3 jam usia POI segar (sebelumnya 6 bar terlalu sempit untuk XAU)
@@ -27,10 +31,22 @@ HTF_ALIGN_SCORE_BONUS = 50
 # Parameter Konfirmasi M5 di dalam POI 15M
 DISPLACEMENT_ATR_MULT_5M = 0.80
 DISPLACEMENT_BODY_RATIO_5M = 0.55
-MIN_FVG_ATR_MULT_5M = 0.20
+MIN_FVG_ATR_MULT_5M = 0.15
 SL_ATR_BUFFER_5M = 0.30
 MAX_FVG_AGE_BARS_5M = 6           # 30 menit (4 bar terlalu sempit untuk loop 5 menit)
 MIN_RR_TP1_5M = 1.5
+
+
+def _is_displacement(c2_body: float, c2_range: float, c2_atr: float, body_mult: float, body_ratio: float) -> bool:
+    """
+    Displacement = body kuat ATAU candle lebar dengan body dominan, dan bukan news spike ekstrem.
+    """
+    if c2_range <= 0 or c2_range > (MAX_DISPLACEMENT_ATR_MULT * c2_atr):
+        return False
+    ratio = c2_body / c2_range
+    strong_body = c2_body >= (body_mult * c2_atr) and ratio >= body_ratio
+    wide_range = c2_range >= (DISPLACEMENT_ALT_RANGE_ATR * c2_atr) and ratio >= DISPLACEMENT_ALT_BODY_RATIO
+    return strong_body or wide_range
 
 
 def compute_fib_levels(leg_low: float, leg_high: float, direction: str) -> dict | None:
@@ -597,10 +613,8 @@ def scan_15m_poi(
                 if c2_range <= 0:
                     continue
 
-                is_disp = (
-                    c2_body >= (DISPLACEMENT_ATR_MULT_15M * c2_atr)
-                    and (c2_body / c2_range) >= DISPLACEMENT_BODY_RATIO_15M
-                    and c2_range <= (MAX_DISPLACEMENT_ATR_MULT * c2_atr)
+                is_disp = _is_displacement(
+                    c2_body, c2_range, c2_atr, DISPLACEMENT_ATR_MULT_15M, DISPLACEMENT_BODY_RATIO_15M
                 )
                 if not is_disp:
                     rej["no_displacement"] += 1
@@ -1019,10 +1033,8 @@ def scan_m5_confirmation(
         if c2_range <= 0:
             continue
 
-        is_disp = (
-            c2_body >= (DISPLACEMENT_ATR_MULT_5M * c2_atr)
-            and (c2_body / c2_range) >= DISPLACEMENT_BODY_RATIO_5M
-            and c2_range <= (MAX_DISPLACEMENT_ATR_MULT * c2_atr)
+        is_disp = _is_displacement(
+            c2_body, c2_range, c2_atr, DISPLACEMENT_ATR_MULT_5M, DISPLACEMENT_BODY_RATIO_5M
         )
         if not is_disp:
             continue
